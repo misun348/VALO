@@ -1,0 +1,736 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>VALORANT Mini - Custom Knife & Motion Patch</title>
+    <style>
+        body {
+            margin: 0; padding: 0; background-color: #f0f3f5;
+            color: #111; font-family: 'Arial', sans-serif; overflow: hidden; user-select: none;
+        }
+        #game-container { position: relative; width: 100vw; height: 100vh; }
+        canvas { display: block; width: 100%; height: 100%; }
+        
+        #crosshair {
+            position: absolute; top: 50%; left: 50%; width: 2px; height: 2px;
+            transform: translate(-50%, -50%); pointer-events: none; z-index: 10;
+        }
+        .ch-line { position: absolute; background: #000000; box-shadow: 0 0 2px #ffffff; }
+        #ch-top    { top: -4px; left: 0px; width: 1.5px; height: 3px; }
+        #ch-bottom { bottom: -4px; left: 0px; width: 1.5px; height: 3px; }
+        #ch-left   { top: 0px; left: -4px; width: 3px; height: 1.5px; }
+        #ch-right  { top: 0px; right: -4px; width: 3px; height: 1.5px; }
+
+        #op-scope {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none; z-index: 9; display: none;
+        }
+        #op-scope::before { content: ''; position: absolute; top: 50%; left: 0; width: 100%; height: 1.5px; background: rgba(0,0,0,0.85); box-shadow: 0 0 2px #fff; }
+        #op-scope::after { content: ''; position: absolute; left: 50%; top: 0; width: 1.5px; height: 100%; background: rgba(0,0,0,0.85); box-shadow: 0 0 2px #fff; }
+
+        #hit-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 12; transition: background 0.1s; }
+
+        .ui-panel { position: absolute; font-weight: 900; pointer-events: none; font-family: monospace; z-index: 5; }
+        
+        #hud-bottom {
+            bottom: 30px; left: 50%; transform: translateX(-50%);
+            display: flex; gap: 40px; background: rgba(245, 247, 250, 0.95);
+            padding: 15px 40px; border-radius: 4px; border-bottom: 4px solid #111;
+            font-size: 24px; min-width: 540px; justify-content: space-between;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.1); color: #111;
+        }
+        .hp-box { color: #00ffaa; font-size: 28px; text-shadow: 0 0 10px rgba(0,255,170,0.2); }
+        .skill-box { color: #3b82f6; font-size: 18px; text-align: center; align-self: center; min-width: 160px; }
+        .weapon-box { color: #222; font-size: 18px; text-align: right; line-height: 1.4; }
+        
+        #kill-status-text {
+            position: absolute; bottom: 105px; left: 50%; transform: translateX(-50%);
+            font-size: 36px; font-weight: 900; color: #ff4655; text-shadow: 0 0 12px rgba(255,70,85,0.7);
+            font-family: 'Arial Black', sans-serif; opacity: 0; transform: translateX(-50%) scale(0.8); transition: all 0.15s cubic-bezier(0.175, 0.885, 0.32, 1.275); z-index: 15;
+        }
+        #kill-status-text.active { opacity: 1; transform: translateX(-50%) scale(1.1); }
+
+        #center-msg { top: 50%; left: 50%; transform: translate(-50%, -50%); font-size: 24px; text-align: center; z-index: 30; color: #111; font-weight: bold; }
+    </style>
+</head>
+<body>
+
+<div id="game-container">
+    <canvas id="gameCanvas"></canvas>
+    <div id="op-scope"></div>
+    <div id="hit-overlay"></div>
+    <div id="crosshair">
+        <div id="ch-top" class="ch-line"></div>
+        <div id="ch-bottom" class="ch-line"></div>
+        <div id="ch-left" class="ch-line"></div>
+        <div id="ch-right" class="ch-line"></div>
+    </div>
+    
+    <div id="kill-status-text">1 Kill</div>
+
+    <div id="hud-bottom" class="ui-panel">
+        <div class="hp-box">🛡️ HP <span id="hp-txt">300</span></div>
+        <div class="skill-box" id="skill-status">⚡ [E] SLIDE READY</div>
+        <div class="weapon-box" id="weapon-txt">[1] VANDAL<br><span style="color:#ff4655; font-size:24px;">25</span> / 25</div>
+    </div>
+    <div id="center-msg" class="ui-panel">화면을 클릭하여 전장 진입<br><span style="font-size:14px; color:#ff4655;">[1] 밴달 | [2] 오퍼레이터 | [3] 카람빗 나이프<br>※ 사운드 & 모션 패치 완료: 칼 가르는 '식-' 소리 / 슬라이드 '슈우욱-' 바람소리 구현</span></div>
+</div>
+
+<script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    let audioCtx = null;
+    let killStack = 0; 
+    let nextBotId = 5;
+
+    function initAudio() { if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+
+    // 에이스/킬피드백 전용 청량한 크리스탈 종소리 시스템 (이전과 완전히 동일함)
+    function createBellTone(freq, startTime, duration, isAceFinal = false) {
+        if (!audioCtx) return;
+        const now = audioCtx.currentTime + startTime;
+        let oscMain = audioCtx.createOscillator(); let gainMain = audioCtx.createGain();
+        oscMain.type = 'sine'; oscMain.frequency.setValueAtTime(freq, now);
+        let oscBell = audioCtx.createOscillator(); let gainBell = audioCtx.createGain();
+        oscBell.type = 'sine'; oscBell.frequency.setValueAtTime(freq * 2.0, now); 
+        let filter = audioCtx.createBiquadFilter(); filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(isAceFinal ? 3000 : 2000, now); filter.Q.setValueAtTime(4, now); 
+        let peakVolume = isAceFinal ? 0.45 : 0.4;
+        gainMain.gain.setValueAtTime(0.001, now); gainMain.gain.linearRampToValueAtTime(peakVolume, now + 0.01);
+        gainBell.gain.setValueAtTime(0.001, now); gainBell.gain.linearRampToValueAtTime(peakVolume * 0.4, now + 0.005);
+        if (isAceFinal) {
+            gainMain.gain.exponentialRampToValueAtTime(0.001, now + duration + 1.8);
+            gainBell.gain.exponentialRampToValueAtTime(0.001, now + duration + 1.0);
+        } else {
+            gainMain.gain.exponentialRampToValueAtTime(0.001, now + duration + 0.8);
+            gainBell.gain.exponentialRampToValueAtTime(0.001, now + duration + 0.4);
+        }
+        oscMain.connect(gainMain); oscBell.connect(gainBell);
+        gainMain.connect(filter); gainBell.connect(filter); filter.connect(audioCtx.destination);
+        oscMain.start(now); oscBell.start(now);
+        oscMain.stop(now + duration + 2.0); oscBell.stop(now + duration + 2.0);
+    }
+
+    function playAceSound() {
+        if (!audioCtx) return;
+        const aceMelody = [329.63, 329.63, 329.63, 392.00]; const timings = [0.0, 0.20, 0.55, 0.75]; 
+        aceMelody.forEach((freq, idx) => {
+            let isAceFinal = (idx === 3); let duration = isAceFinal ? 1.0 : 0.14;
+            createBellTone(freq, timings[idx], duration, isAceFinal);
+        });
+    }
+
+    function playKillFeedbackSound() {
+        if (!audioCtx) return; killStack++; 
+        if (killStack >= 5) { playAceSound(); return; }
+        let targetFreq = 329.63; 
+        if (killStack === 2) targetFreq = 369.99; if (killStack === 3) targetFreq = 392.00; if (killStack === 4) targetFreq = 440.00; 
+        createBellTone(targetFreq, 0, 0.25, false);
+    }
+
+    // 🔊 [오디오 커스텀] 무기 발사 및 칼을 가르는 "식- 식-" 소리 구현
+    function playWeaponSound(type) {
+        if (!audioCtx) return; const now = audioCtx.currentTime;
+        if (type === 'vandal' || type === 'operator') {
+            let bufferSize = audioCtx.sampleRate * 0.2; let buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate); let data = buffer.getChannelData(0);
+            for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
+            let noise = audioCtx.createBufferSource(); noise.buffer = buffer; let noiseFilter = audioCtx.createBiquadFilter();
+            noiseFilter.type = 'bandpass'; noiseFilter.frequency.setValueAtTime(type === 'vandal' ? 780 : 420, now);
+            let noiseGain = audioCtx.createGain(); noiseGain.gain.setValueAtTime(type === 'vandal' ? 0.2 : 0.35, now);
+            noiseGain.gain.exponentialRampToValueAtTime(0.001, now + (type === 'vandal' ? 0.1 : 0.22));
+            noise.connect(noiseFilter); noiseFilter.connect(noiseGain); noiseGain.connect(audioCtx.destination); noise.start(now);
+        } 
+        // ⚔️ 칼 좌클릭/우클릭: "식- 식-" 하는 사실적인 공기 파동 가르는 소리 (노이즈 필터링 기반)
+        else if (type === 'knife' || type === 'heavy_knife') {
+            let isHeavy = (type === 'heavy_knife');
+            let bufferSize = audioCtx.sampleRate * (isHeavy ? 0.4 : 0.25);
+            let buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+            let data = buffer.getChannelData(0);
+            for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
+
+            let noise = audioCtx.createBufferSource();
+            noise.buffer = buffer;
+
+            let filter = audioCtx.createBiquadFilter();
+            filter.type = 'bandpass';
+            // "식-" 소리를 내기 위해 고안된 중고역대 주파수 및 좁은 대역폭 Q값 설정
+            filter.frequency.setValueAtTime(isHeavy ? 1800 : 2400, now);
+            filter.frequency.exponentialRampToValueAtTime(isHeavy ? 1000 : 1500, now + (isHeavy ? 0.3 : 0.18));
+            filter.Q.setValueAtTime(5.0, now);
+
+            let gain = audioCtx.createGain();
+            gain.gain.setValueAtTime(0.01, now);
+            gain.gain.linearRampToValueAtTime(isHeavy ? 0.35 : 0.28, now + 0.03);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + (isHeavy ? 0.38 : 0.22));
+
+            noise.connect(filter);
+            filter.connect(gain);
+            gain.connect(audioCtx.destination);
+            noise.start(now);
+        }
+    }
+
+    // 💨 [오디오 커스텀] 슬라이드시 발생하는 청량하고 시원한 "슈우욱-" 바람소리 효과음
+    function playSlideSound() {
+        if (!audioCtx) return; const now = audioCtx.currentTime;
+        let bufferSize = audioCtx.sampleRate * 0.75;
+        let buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate); let data = buffer.getChannelData(0);
+        for (let i = 0; i < bufferSize; i++) { data[i] = Math.random() * 2 - 1; }
+        
+        let noise = audioCtx.createBufferSource(); noise.buffer = buffer;
+        let filter = audioCtx.createBiquadFilter(); 
+        filter.type = 'bandpass';
+        
+        // 저음에서 고음으로 긁어 올렸다가 아래로 빠지는 다이내믹 윈드 노이즈 설계
+        filter.frequency.setValueAtTime(450, now); 
+        filter.frequency.linearRampToValueAtTime(2600, now + 0.25);
+        filter.frequency.exponentialRampToValueAtTime(700, now + 0.7);
+        filter.Q.setValueAtTime(3.5, now);
+
+        let gain = audioCtx.createGain(); 
+        gain.gain.setValueAtTime(0.01, now);
+        gain.gain.linearRampToValueAtTime(0.4, now + 0.15); // 바람이 타는 시점 최고조
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.72);
+
+        noise.connect(filter); filter.connect(gain); gain.connect(audioCtx.destination); 
+        noise.start(now);
+    }
+
+    function resize() { canvas.width = window.innerWidth; canvas.height = window.innerHeight; }
+    window.addEventListener('resize', resize); resize();
+
+    const map = [
+        [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+        [1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],
+        [1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],
+        [1,0,1,1,1,0,0,0,0,0,0,1,1,1,0,1],
+        [1,0,1,1,1,0,0,0,0,0,0,1,1,1,0,1],
+        [1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],
+        [1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],
+        [1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],
+        [1,0,1,1,1,0,0,0,0,0,0,1,1,1,0,1],
+        [1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],
+        [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]
+    ];
+
+    const baseSpeed = 1.125;
+    const player = {
+        x: 7.5, y: 5.5, dirX: 0, dirY: -1, planeX: 0.66, planeY: 0, pitch: 0, speed: baseSpeed, hp: 300,
+        vertPos: 0, vertVel: 0, isGrounded: true,
+        currentWeapon: 1, vandalAmmo: 25, operatorAmmo: 5, isZoomed: false, isReloading: false, reloadTimer: 0,
+        isSliding: false, slideTimer: 0, slideCooldown: 0, slideDirX: 0, slideDirY: 0
+    };
+
+    let bots = [
+        {id: 1, x: 3.5, y: 2.5, hp: 100, dead: false, lastAttack: 0, visible: false},
+        {id: 2, x: 11.5, y: 2.5, hp: 100, dead: false, lastAttack: 0, visible: false},
+        {id: 3, x: 3.5, y: 7.5, hp: 100, dead: false, lastAttack: 0, visible: false},
+        {id: 4, x: 11.5, y: 7.5, hp: 100, dead: false, lastAttack: 0, visible: false}
+    ];
+
+    let botProjectiles = []; let isDeadSequence = false; const keys = { w: false, a: false, s: false, d: false };
+    let isPointerLocked = false; let isMouseDown = false; let lastTime = performance.now(); let lastShotTime = 0;
+    let shootFlash = 0; let camShakeX = 0; let camShakeY = 0; let killUiTimer = null;
+
+    let knifeState = 'idle'; // 'idle', 'left_swing' (좌클릭 연속 페이즈), 'right_heavy' (우클릭 찌르기 페이즈)
+    let knifeTimer = 0; let knifeTrails = []; let knifeAuras = [];    
+
+    document.addEventListener('click', () => { if(!isPointerLocked) { canvas.requestPointerLock(); initAudio(); } });
+    window.addEventListener('contextmenu', e => e.preventDefault());
+
+    window.addEventListener('mousedown', (e) => {
+        if (!isPointerLocked || player.hp <= 0) return;
+        if (player.currentWeapon === 3) {
+            if (knifeState !== 'idle') return; 
+            if (e.button === 0) {
+                knifeState = 'left_swing'; knifeTimer = 0;
+                playWeaponSound('knife'); handleAttack();
+            } else if (e.button === 2) {
+                knifeState = 'right_heavy'; knifeTimer = 0;
+                playWeaponSound('heavy_knife'); handleAttack();
+            }
+        } else {
+            if (e.button === 0) { isMouseDown = true; handleAttack(); }
+            if (e.button === 2) {
+                player.isZoomed = !player.isZoomed;
+                document.getElementById('op-scope').style.display = (player.isZoomed && player.currentWeapon === 2) ? 'block' : 'none';
+                document.getElementById('crosshair').style.display = (player.isZoomed && player.currentWeapon === 2) ? 'none' : 'block';
+            }
+        }
+    });
+    window.addEventListener('mouseup', (e) => { if (e.button === 0) isMouseDown = false; });
+
+    document.addEventListener('pointerlockchange', () => {
+        isPointerLocked = (document.pointerLockElement === canvas);
+        if(!isDeadSequence) document.getElementById('center-msg').style.display = isPointerLocked ? 'none' : 'block';
+        if(!isPointerLocked) isMouseDown = false;
+    });
+
+    document.addEventListener('mousemove', (e) => {
+        if (!isPointerLocked || player.hp <= 0) return;
+        let currentSens = player.isZoomed ? (player.currentWeapon === 2 ? 0.0004 : 0.0007) : 0.0012;
+        let rots = e.movementX * currentSens; let oldDirX = player.dirX;
+        player.dirX = player.dirX * Math.cos(rots) - player.dirY * Math.sin(rots);
+        player.dirY = oldDirX * Math.sin(rots) + player.dirY * Math.cos(rots);
+        let oldPlaneX = player.planeX;
+        player.planeX = player.planeX * Math.cos(rots) - player.planeY * Math.sin(rots);
+        player.planeY = oldPlaneX * Math.sin(rots) + player.planeY * Math.cos(rots);
+        player.pitch = Math.max(-400, Math.min(400, player.pitch - e.movementY * 1.2));
+    });
+
+    window.addEventListener('keydown', (e) => {
+        let k = e.key.toLowerCase(); 
+        if(k === ' ' && player.isGrounded && player.hp > 0 && !player.isSliding) { player.vertVel = 4.2; player.isGrounded = false; }
+        if(k === 'e' && player.hp > 0 && !player.isSliding && player.slideCooldown <= 0) { triggerSliding(); }
+        if(k in keys) keys[k] = true;
+        
+        if(e.key === '1' || e.key === '2' || e.key === '3') {
+            player.currentWeapon = parseInt(e.key); player.isZoomed = false; player.isReloading = false;
+            document.getElementById('op-scope').style.display = 'none'; document.getElementById('crosshair').style.display = 'block';
+            if(player.currentWeapon === 3) { knifeState = 'idle'; knifeTimer = 0; knifeTrails = []; knifeAuras = []; }
+            updateWeaponSpeed();
+        }
+        if(k === 'r' && !isDeadSequence) {
+            if(player.currentWeapon === 1 && player.vandalAmmo < 25 && !player.isReloading) startReload(1800);
+            if(player.currentWeapon === 2 && player.operatorAmmo < 5 && !player.isReloading) startReload(2500);
+        }
+    });
+
+    window.addEventListener('keyup', (e) => { let k = e.key.toLowerCase(); if(k in keys) keys[k] = false; });
+
+    function triggerSliding() {
+        player.isSliding = true; player.slideTimer = 0.45; player.slideCooldown = 5.0; 
+        let mx = 0, my = 0;
+        if (keys.w) { mx += player.dirX; my += player.dirY; } if (keys.s) { mx -= player.dirX; my -= player.dirY; }
+        if (keys.d) { mx += player.planeX; my += player.planeY; } if (keys.a) { mx -= player.planeX; my -= player.planeY; }
+        if (mx === 0 && my === 0) { mx = player.dirX; my = player.dirY; }
+        let len = Math.hypot(mx, my); player.slideDirX = mx / len; player.slideDirY = my / len;
+        player.vertPos = 0; player.isGrounded = true; playSlideSound(); 
+    }
+    function startReload(timeMs) { player.isReloading = true; player.reloadTimer = timeMs; player.isZoomed = false; document.getElementById('op-scope').style.display = 'none'; updateHud(); }
+    
+    function updateWeaponSpeed() {
+        let currentBase = player.currentWeapon === 3 ? baseSpeed * 1.45 : baseSpeed;
+        if (player.isSliding) player.speed = currentBase * 5.0; else player.speed = currentBase;
+        updateHud();
+    }
+
+    function updateHud() {
+        let ammoStr = player.isReloading ? "<span style='color:#e0a98c; font-size:18px;'>RELOADING...</span>" :
+                      player.currentWeapon === 1 ? `<span style='color:#ff4655; font-size:24px;'>${player.vandalAmmo}</span> / 25` :
+                      player.currentWeapon === 2 ? `<span style='color:#ff4655; font-size:24px;'>${player.operatorAmmo}</span> / 5` : `<span style='color:#00d4ff; font-size:24px;'>CUSTOM MATRIX</span>`;
+        document.getElementById('weapon-txt').innerHTML = player.currentWeapon === 1 ? `[1] VANDAL<br>${ammoStr}` : player.currentWeapon === 2 ? `[2] OPERATOR<br>${ammoStr}` : `[3] KARAMBIT<br>${ammoStr}`;
+    }
+
+    function handleAttack() {
+        if (player.hp <= 0 || player.isReloading || player.isSliding) return; 
+        let now = Date.now();
+        let delay = player.currentWeapon === 1 ? 130 : player.currentWeapon === 2 ? 1300 : 650; // 애니메이션 타임라인 확장을 고려한 나이프 딜레이 조정
+        if (player.currentWeapon !== 3 && now - lastShotTime < delay) return;
+
+        if (player.currentWeapon === 1) { if(player.vandalAmmo <= 0) { startReload(1800); return; } player.vandalAmmo--; playWeaponSound('vandal'); camShakeY = 12; camShakeX = (Math.random()-0.5)*6; }
+        if (player.currentWeapon === 2) { if(player.operatorAmmo <= 0) { startReload(2500); return; } player.operatorAmmo--; playWeaponSound('operator'); camShakeY = 30; camShakeX = (Math.random()-0.5)*10; }
+        if (player.currentWeapon === 3) { if (knifeState === 'right_heavy') { camShakeX = -12; camShakeY = 18; } else { camShakeX = 14; camShakeY = 6; } }
+        
+        if (player.currentWeapon !== 3) lastShotTime = now; 
+        updateHud(); shootFlash = 3;
+        
+        let zoomScale = player.isZoomed ? (player.currentWeapon === 2 ? 0.33 : 0.66) : 1.0;
+        let currentHeightOffset = player.isSliding ? -32 : player.vertPos * 0.8;
+        let aimX = canvas.width / 2; let aimY = canvas.height / 2 - currentHeightOffset;
+        let hitTarget = null; let minD = Infinity; let isHead = false;
+
+        bots.forEach(b => {
+            if (b.dead || !b.visible) return;
+            let dx = b.x - player.x; let dy = b.y - player.y; let dist = Math.hypot(dx, dy);
+            if (player.currentWeapon === 3 && dist > 3.8) return; 
+
+            let invDet = 1.0 / (player.planeX * player.dirY - player.dirX * player.planeY);
+            let tx = invDet * (player.dirY * dx - player.dirX * dy); let ty = invDet * (-player.planeY * dx + player.planeX * dy);
+
+            if (ty > 0) {
+                let sx = Math.floor((canvas.width / 2) * (1 + (tx / ty) / zoomScale));
+                let size = Math.abs(Math.floor((canvas.height / ty) / zoomScale));
+                let width = size * 0.315; 
+                if (Math.abs(aimX - sx) < width / 2 && dist < minD) {
+                    let centerWindowY = canvas.height / 2 + player.pitch + (player.isSliding ? -120 : player.vertPos * (size * 0.45));
+                    let boxTop = -size / 2 + centerWindowY; let boxBottom = size / 2 + centerWindowY;
+                    if (aimY >= boxTop && aimY <= boxBottom) { minD = dist; hitTarget = b; let headH = size * 0.10; isHead = (aimY >= boxTop && aimY <= boxTop + headH); }
+                }
+            }
+        });
+
+        if (hitTarget) {
+            let damage = player.currentWeapon === 3 ? (knifeState === 'right_heavy' ? 165 : 75) : (isHead ? 160 : 40); 
+            if (player.currentWeapon === 2) damage = 150;
+            hitTarget.hp -= damage;
+
+            if (hitTarget.hp <= 0) {
+                hitTarget.dead = true; playKillFeedbackSound(); 
+                const killUi = document.getElementById('kill-status-text');
+                let hudMessage = "⚔️ 1 KILL";
+                if (killStack === 2) hudMessage = "⚔️ DOUBLE KILL";
+                else if (killStack === 3) hudMessage = "⚔️ TRIPLE KILL";
+                else if (killStack === 4) hudMessage = "⚔️ QUADRA KILL";
+                else if (killStack >= 5) hudMessage = "🔥 ACE (BELL RESONANCE)";
+                
+                killUi.innerText = hudMessage; killUi.classList.add('active');
+                if(killUiTimer) clearTimeout(killUiTimer);
+                killUiTimer = setTimeout(() => killUi.classList.remove('active'), 1800);
+                checkAndRespawnBots();
+            }
+        }
+    }
+
+    function checkAndRespawnBots() {
+        const aliveBots = bots.filter(b => !b.dead);
+        if (aliveBots.length === 0) {
+            const spawnPoints = [{x: 2.5, y: 2.5}, {x: 13.5, y: 2.5}, {x: 2.5, y: 8.5}, {x: 13.5, y: 8.5}];
+            let chosenPoints = spawnPoints.sort(() => 0.5 - Math.random()).slice(0, 3);
+            chosenPoints.forEach(pt => { bots.push({ id: nextBotId++, x: pt.x, y: pt.y, hp: 100, dead: false, lastAttack: Date.now() + 500, visible: false }); });
+        }
+    }
+
+    function handleBotAI(dt) {
+        if (player.hp <= 0) return;
+        bots.forEach(b => {
+            if (b.dead) { b.visible = false; return; }
+            let dx = b.x - player.x; let dy = b.y - player.y; let dist = Math.hypot(dx, dy);
+            let x = Math.floor(player.x); let y = Math.floor(player.y); let tx = Math.floor(b.x); let ty = Math.floor(b.y);
+            let vis = true; let x0 = x, y0 = y; let dX = Math.abs(tx - x), dY = Math.abs(ty - y);
+            let sx = x < tx ? 1 : -1, sy = y < ty ? 1 : -1, err = dX - dY;
+            while(true) {
+                if (x0 < 0 || x0 >= map[0].length || y0 < 0 || y0 >= map.length || map[y0][x0] === 1) { vis = false; break; }
+                if (x0 === tx && y0 === ty) break;
+                let e2 = 2 * err; if (e2 > -dY) { err -= dY; x0 += sx; } if (e2 < dX) { err += dX; y0 += sy; }
+            }
+            b.visible = vis && (dist < 15.0);
+            
+            if (b.visible && Date.now() - b.lastAttack > 900) { 
+                b.lastAttack = Date.now(); 
+                let pAngle = Math.atan2(-dy, -dx); 
+                botProjectiles.push({ x: b.x, y: b.y, vx: Math.cos(pAngle) * 6.8, vy: Math.sin(pAngle) * 6.8, life: 3.0 }); 
+            }
+        });
+
+        for (let i = botProjectiles.length - 1; i >= 0; i--) {
+            let p = botProjectiles[i]; p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+            if (p.x < 0 || p.x >= map[0].length || p.y < 0 || p.y >= map.length || map[Math.floor(p.y)][Math.floor(p.x)] === 1 || p.life <= 0) { botProjectiles.splice(i, 1); continue; }
+            if (Math.hypot(p.x - player.x, p.y - player.y) < 0.35) {
+                botProjectiles.splice(i, 1); let finalDmg = player.isSliding ? 10 : 20; player.hp = Math.max(0, player.hp - finalDmg); document.getElementById('hp-txt').innerText = player.hp;
+                document.getElementById('hit-overlay').style.backgroundColor = "rgba(255, 70, 85, 0.4)"; setTimeout(() => document.getElementById('hit-overlay').style.backgroundColor = "transparent", 80);
+            }
+        }
+
+        if (player.hp <= 0 && !isDeadSequence) {
+            isDeadSequence = true; isMouseDown = false; player.isSliding = false; let countdown = 3; document.exitPointerLock();
+            let interval = setInterval(() => { countdown--; if(countdown > 0) document.getElementById('center-msg').innerHTML = `DEFEATED<br><span style='font-size:16px; color:#ff4655;'>${countdown}초 후 자동으로 부활합니다...</span>`; else { clearInterval(interval); respawn(); } }, 1000);
+            document.getElementById('center-msg').innerHTML = `DEFEATED<br><span style='font-size:16px; color:#ff4655;'>3초 후 자동으로 부활합니다...</span>`; document.getElementById('center-msg').style.display = 'block';
+        }
+    }
+
+    function updatePhysics(dt) {
+        if (!player.isGrounded) { player.vertVel -= 9.8 * dt; player.vertPos += player.vertVel * dt * 110; if (player.vertPos <= 0) { player.vertPos = 0; player.vertVel = 0; player.isGrounded = true; } }
+        if (player.slideCooldown > 0) { player.slideCooldown = Math.max(0, player.slideCooldown - dt); }
+        if (player.isSliding) { player.slideTimer -= dt; player.vertPos = -45; if (player.slideTimer <= 0) { player.isSliding = false; player.vertPos = 0; } }
+
+        let skillUi = document.getElementById('skill-status');
+        if (player.isSliding) { skillUi.innerText = "⚡ SLIDING..."; skillUi.style.color = "#00ffaa"; } 
+        else if (player.slideCooldown > 0) { skillUi.innerText = `⏳ CD: ${player.slideCooldown.toFixed(1)}s`; skillUi.style.color = "#ff4655"; } 
+        else { skillUi.innerText = "⚡ [E] SLIDE READY"; skillUi.style.color = "#3b82f6"; }
+
+        if (player.hp <= 0) return;
+        if (isMouseDown && player.currentWeapon === 1) handleAttack();
+
+        updateWeaponSpeed();
+        let moveX = 0, moveY = 0;
+        if (player.isSliding) { moveX = player.slideDirX; moveY = player.slideDirY; } 
+        else {
+            if (keys.w) { moveX += player.dirX; moveY += player.dirY; } if (keys.s) { moveX -= player.dirX; moveY -= player.dirY; }
+            if (keys.d) { moveX += player.planeX; moveY += player.planeY; } if (keys.a) { moveX -= player.planeX; moveY -= player.planeY; }
+        }
+
+        let targetX = player.x + moveX * player.speed * dt; let targetY = player.y + moveY * player.speed * dt;
+        if (map[Math.floor(player.y)][Math.floor(targetX)] === 0) player.x = targetX;
+        if (map[Math.floor(targetY)][Math.floor(player.x)] === 0) player.y = targetY;
+
+        if (shootFlash > 0) shootFlash--; camShakeX *= 0.85; camShakeY *= 0.85;
+
+        // ⚔️ [모션 물리엔진 확장] 애니메이션 상태 타임트랙 연산
+        if (player.currentWeapon === 3) {
+            if (knifeState !== 'idle') {
+                knifeTimer += dt;
+                let maxDuration = knifeState === 'left_swing' ? 0.65 : 0.80; // 확장된 복합 모션 재생 시간 보정
+                if (knifeTimer >= maxDuration) { knifeState = 'idle'; knifeTimer = 0; }
+            }
+        }
+        
+        knifeTrails.forEach(t => t.life -= dt * 3.8);
+        knifeTrails = knifeTrails.filter(t => t.life > 0);
+
+        knifeAuras.forEach(p => {
+            p.x += p.vx * dt * 60; p.y += p.vy * dt * 60; p.size *= 0.93; p.life -= dt * 2.0;
+        });
+        knifeAuras = knifeAuras.filter(p => p.life > 0 && p.size > 0.5);
+    }
+
+    function render() {
+        let horizon = canvas.height / 2 + player.pitch + camShakeY + player.vertPos * 0.75;
+        ctx.save(); ctx.translate(camShakeX, 0);
+        ctx.fillStyle = "#e2e8f0"; ctx.fillRect(0, 0, canvas.width, horizon); 
+        ctx.fillStyle = "#cbd5e1"; ctx.fillRect(0, horizon, canvas.width, canvas.height - horizon); 
+
+        let zBuffer = new Array(canvas.width).fill(Infinity);
+        let zoomScale = player.isZoomed ? (player.currentWeapon === 2 ? 0.33 : 0.66) : 1.0;
+
+        for (let x = 0; x < canvas.width; x++) {
+            let cameraX = (2 * x / canvas.width - 1) * zoomScale;
+            let rayDirX = player.dirX + player.planeX * cameraX; let rayDirY = player.dirY + player.planeY * cameraX;
+            let mapX = Math.floor(player.x); let mapY = Math.floor(player.y);
+            let sideDistX, sideDistY; let deltaDistX = Math.abs(1 / rayDirX); let deltaDistY = Math.abs(1 / rayDirY);
+            let perpWallDist; let stepX, stepY; let hit = 0; let side;
+
+            if (rayDirX < 0) { stepX = -1; sideDistX = (player.x - mapX) * deltaDistX; } 
+            else { stepX = 1; sideDistX = (mapX + 1.0 - player.x) * deltaDistX; }
+            if (rayDirY < 0) { stepY = -1; sideDistY = (player.y - mapY) * deltaDistY; } 
+            else { stepY = 1; sideDistY = (mapY + 1.0 - player.y) * deltaDistY; }
+
+            while (hit === 0) {
+                if (sideDistX < sideDistY) { sideDistX += deltaDistX; mapX += stepX; side = 0; } 
+                else { sideDistY += deltaDistY; mapY += stepY; side = 1; }
+                if (map[mapY][mapX] > 0) hit = map[mapY][mapX];
+            }
+
+            perpWallDist = side === 0 ? (mapX - player.x + (1 - stepX) / 2) / rayDirX : (mapY - player.y + (1 - stepY) / 2) / rayDirY;
+            zBuffer[x] = perpWallDist;
+            let lineHeight = Math.floor((canvas.height / perpWallDist) / zoomScale);
+            let drawStart = Math.max(-canvas.height*2, -lineHeight / 2 + horizon); let drawEnd = Math.min(canvas.height*3, lineHeight / 2 + horizon);
+            let shade = Math.min(1, 1 / (perpWallDist * 0.15));
+            ctx.fillStyle = side === 1 ? `rgba(148, 163, 184, ${shade})` : `rgba(178, 190, 205, ${shade})`;
+            ctx.fillRect(x, drawStart, 1, drawEnd - drawStart);
+        }
+
+        bots.sort((a, b) => Math.hypot(player.x - b.x, player.y - b.y) - Math.hypot(player.x - a.x, player.y - a.y));
+        bots.forEach(b => {
+            if (b.dead || !b.visible) return;
+            let dx = b.x - player.x; let dy = b.y - player.y;
+            let invDet = 1.0 / (player.planeX * player.dirY - player.dirX * player.planeY);
+            let tx = invDet * (player.dirY * dx - player.dirX * dy); let ty = invDet * (-player.planeY * dx + player.planeX * dy);
+            if (ty <= 0.1) return;
+            let sx = Math.floor((canvas.width / 2) * (1 + (tx / ty) / zoomScale));
+            let size = Math.abs(Math.floor((canvas.height / ty) / zoomScale));
+            if (sx + size/4 < 0 || sx - size/4 >= canvas.width || zBuffer[sx] < ty) return;
+
+            let boxTop = -size / 2 + horizon; let width = size * 0.315; let startX = sx - width / 2; let headH = size * 0.10;
+            ctx.fillStyle = "#e0a98c"; ctx.fillRect(sx - headH/2, boxTop, headH, headH);
+            ctx.fillStyle = "#ff2a35"; ctx.fillRect(sx - headH/2, boxTop + headH*0.3, headH, headH*0.25);
+            let chestTop = boxTop + headH; let chestH = size * 0.50;
+            ctx.fillStyle = "#334155"; ctx.fillRect(startX, chestTop, width, chestH);
+            let legsTop = chestTop + chestH; let legsH = size * 0.40;
+            ctx.fillStyle = "#475569"; ctx.fillRect(startX + width*0.06, legsTop, width*0.36, legsH); ctx.fillRect(startX + width*0.58, legsTop, width*0.36, legsH);
+        });
+
+        botProjectiles.forEach(p => {
+            let dx = p.x - player.x; let dy = p.y - player.y;
+            let invDet = 1.0 / (player.planeX * player.dirY - player.dirX * player.planeY);
+            let tx = invDet * (player.dirY * dx - player.dirX * dy); let ty = invDet * (-player.planeY * dx + player.planeX * dy);
+            if (ty <= 0.1) return;
+            let sx = Math.floor((canvas.width / 2) * (1 + (tx / ty) / zoomScale));
+            let size = Math.abs(Math.floor((canvas.height / ty) / zoomScale));
+            if (sx < 0 || sx >= canvas.width || zBuffer[sx] < ty) return;
+            let pSize = Math.max(4, size * 0.09);
+            ctx.fillStyle = "#ff3b30"; ctx.beginPath(); ctx.arc(sx, horizon + (size * 0.05), pSize, 0, Math.PI * 2); ctx.fill();
+        });
+
+        if (player.currentWeapon === 3 && knifeAuras.length > 0) {
+            ctx.save(); ctx.globalCompositeOperation = 'screen';
+            knifeAuras.forEach(p => {
+                let alpha = p.life;
+                let grad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.size);
+                grad.addColorStop(0, `rgba(0, 242, 255, ${alpha * 0.95})`);
+                grad.addColorStop(0.4, `rgba(0, 110, 255, ${alpha * 0.45})`);
+                grad.addColorStop(1, `rgba(138, 43, 226, 0)`);
+                ctx.fillStyle = grad; ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
+            });
+            ctx.restore();
+        }
+
+        if (player.currentWeapon === 3 && knifeTrails.length > 1) {
+            ctx.save();
+            for (let i = 1; i < knifeTrails.length; i++) {
+                let p1 = knifeTrails[i - 1]; let p2 = knifeTrails[i];
+                let alpha = (p1.life + p2.life) / 2;
+                ctx.strokeStyle = `rgba(0, 212, 255, ${alpha * 0.65})`; ctx.lineWidth = 36 * alpha; ctx.lineCap = 'round';
+                ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+                ctx.strokeStyle = `rgba(255, 255, 255, ${alpha * 0.95})`; ctx.lineWidth = 9 * alpha;
+                ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+            }
+            ctx.restore();
+        }
+
+        if (!(player.isZoomed && player.currentWeapon === 2)) drawFPSPerspectiveWeapon(horizon);
+        ctx.restore();
+    }
+
+    function draw3DKarambitFace(ctx, points, depthX, depthY, isBackSide, colorObj) {
+        ctx.fillStyle = colorObj.side;
+        for (let i = 0; i < points.length - 1; i++) {
+            ctx.beginPath(); ctx.moveTo(points[i].x, points[i].y); ctx.lineTo(points[i+1].x, points[i+1].y);
+            ctx.lineTo(points[i+1].x + depthX, points[i+1].y + depthY); ctx.lineTo(points[i].x + depthX, points[i].y + depthY);
+            ctx.closePath(); ctx.fill();
+        }
+        ctx.save(); ctx.translate(depthX > 0 ? 0 : depthX, depthY > 0 ? 0 : depthY);
+        let bodyGrad = ctx.createLinearGradient(0, -100, 150, 50);
+        if (isBackSide) { bodyGrad.addColorStop(0, colorObj.backStart); bodyGrad.addColorStop(1, colorObj.backEnd); } 
+        else { bodyGrad.addColorStop(0, colorObj.frontStart); bodyGrad.addColorStop(1, colorObj.frontEnd); }
+        ctx.fillStyle = bodyGrad; ctx.beginPath(); ctx.moveTo(points[0].x, points[0].y);
+        for(let i=1; i<points.length; i++) ctx.lineTo(points[i].x, points[i].y);
+        ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = isBackSide ? "rgba(255,255,255,0.15)" : "rgba(255,255,255,0.75)"; ctx.lineWidth = isBackSide ? 1.5 : 3.5;
+        ctx.beginPath(); ctx.moveTo(points[0].x, points[0].y); ctx.lineTo(points[points.length-1].x, points[points.length-1].y); ctx.stroke();
+        ctx.restore();
+    }
+
+    function drawFPSPerspectiveWeapon(horizon) {
+        let idleBob = Math.sin(Date.now() * 0.004) * 3 + player.vertPos * 0.22;
+        let muzzleX = 0, muzzleY = 0;
+
+        if (player.currentWeapon === 1) {
+            ctx.save(); let rx = canvas.width * 0.82; let ry = canvas.height - 40 + idleBob;
+            ctx.translate(rx, ry); ctx.rotate(-Math.PI / 6);
+            ctx.fillStyle = "#272930"; ctx.fillRect(-35, -200, 48, 210);
+            ctx.fillStyle = "#1e2026"; ctx.fillRect(-28, -160, 36, 120);
+            ctx.fillStyle = "#5c2e16"; ctx.fillRect(-24, -90, 28, 70);
+            ctx.fillStyle = "#181a1f"; ctx.beginPath(); ctx.moveTo(-35, -40); ctx.lineTo(-65, 10); ctx.lineTo(-45, 25); ctx.lineTo(-15, -30); ctx.closePath(); ctx.fill();
+            ctx.fillStyle = "#3a3f4d"; ctx.fillRect(-20, -320, 22, 120);
+            ctx.fillStyle = "#0c0d10"; ctx.beginPath(); ctx.moveTo(-9, -320); ctx.lineTo(-18, -345); ctx.lineTo(-2, -320); ctx.closePath(); ctx.fill();
+            ctx.fillStyle = "#0f1115"; ctx.fillRect(-13, -380, 8, 60);
+            muzzleX = rx - Math.sin(-Math.PI / 6) * -380; muzzleY = ry + Math.cos(-Math.PI / 6) * -380; ctx.restore();
+        } 
+        else if (player.currentWeapon === 2) {
+            ctx.save(); let rx = canvas.width * 0.85; let ry = canvas.height + 20 + idleBob;
+            ctx.translate(rx, ry); ctx.rotate(-Math.PI / 5.2);
+            ctx.fillStyle = "#141619"; ctx.fillRect(-50, -220, 65, 240);
+            ctx.fillStyle = "#2c3238"; ctx.fillRect(-40, -180, 45, 130);
+            ctx.fillStyle = "#ffffff"; ctx.fillRect(-55, -120, 10, 10);
+            ctx.fillStyle = "#191b1e"; ctx.fillRect(-35, -260, 26, 90); ctx.fillStyle = "#0d0e10"; ctx.fillRect(-48, -310, 42, 60);
+            ctx.fillStyle = "#22252a"; ctx.fillRect(-25, -440, 24, 220); ctx.fillStyle = "#090a0c"; ctx.fillRect(-19, -560, 12, 120);
+            ctx.fillStyle = "#2c3238"; ctx.fillRect(-23, -585, 20, 25);
+            muzzleX = rx - Math.sin(-Math.PI / 5.2) * -585; muzzleY = ry + Math.cos(-Math.PI / 5.2) * -585; ctx.restore();
+        }
+        else if (player.currentWeapon === 3) {
+            // 기본 카람빗 좌표 베이스
+            let baseX = canvas.width * 0.76; let baseY = canvas.height - 150 + idleBob;
+            let rotX = 0; let rotY = 0; let rotZ = Math.PI * 0.25; 
+            
+            // ⚔️ [모션 튜닝] 좌클릭/우클릭 멀티 스테이지 애니메이션 매트릭스 구현
+            if (knifeState === 'left_swing') {
+                let progress = knifeTimer / 0.65; // 전체 시퀀스 러닝타임
+                
+                if (progress < 0.45) {
+                    // 페이즈 1: 우측 ➡️ 좌측으로 길게 휘둘러 베기
+                    let p1 = progress / 0.45;
+                    rotZ = (Math.PI * 0.25) + (p1 * Math.PI * 1.3); // 좌측으로 길게 회전
+                    rotY = Math.sin(p1 * Math.PI) * (Math.PI * 0.65); 
+                    baseX -= p1 * 260; // 좌측 동선 확장
+                    baseY -= Math.sin(p1 * Math.PI) * 60;
+                } else {
+                    // 페이즈 2: 원래 자리로 고속 복귀하면서 스타일리시하게 카람빗 한 바퀴 스핀(360도 회전)!
+                    let p2 = (progress - 0.45) / 0.55;
+                    let spinAngle = p2 * Math.PI * 2.0; // 360도 정회전
+                    rotZ = (Math.PI * 0.25) + (Math.PI * 1.3) - (p2 * Math.PI * 1.3) + spinAngle;
+                    baseX = (canvas.width * 0.76 - 260) + (p2 * 260); // 부드럽게 원위치 회귀
+                    baseY = (canvas.height - 150 + idleBob);
+                }
+            } 
+            else if (knifeState === 'right_heavy') {
+                let progress = knifeTimer / 0.80;
+                
+                if (progress < 0.35) {
+                    // 페이즈 1: 제자리에서 정면을 향해 깊게 정밀 찌르기 (스케일 밀치기 및 깊이 왜곡)
+                    let p1 = progress / 0.35;
+                    rotZ = (Math.PI * 0.25) - (p1 * Math.PI * 0.2); // 정면 겨냥 각도 제어
+                    rotX = p1 * 0.4;
+                    baseX -= p1 * 40; 
+                    baseY -= p1 * 140; // 앞쪽(위쪽 방향)으로 돌진하는 찌르기 깊이감 구현
+                } else if (progress < 0.70) {
+                    // 페이즈 2: 찌른 상태에서 왼쪽으로 사정없이 길게 그어버리기
+                    let p2 = (progress - 0.35) / 0.35;
+                    rotZ = (Math.PI * 0.05) + (p2 * Math.PI * 0.95); // 왼쪽 방향 대각선 강타 아크
+                    baseX = (canvas.width * 0.76 - 40) - (p2 * 320); // 좌측 외곽까지 궤적 긋기
+                    baseY = (canvas.height - 150 + idleBob - 140) + (p2 * 80);
+                } else {
+                    // 페이즈 3: 좌측 극단에서 자연스럽게 가드를 올리며 다시 원래 대기 자세로 원복
+                    let p3 = (progress - 0.70) / 0.30;
+                    rotZ = (Math.PI * 1.0) - (p3 * Math.PI * 0.75);
+                    baseX = (canvas.width * 0.76 - 360) + (p3 * 360);
+                    baseY = (canvas.height - 150 + idleBob - 60) + (p3 * 60);
+                }
+            }
+
+            ctx.save(); ctx.translate(baseX, baseY);
+            let cosY = Math.cos(rotY); let sinY = Math.sin(rotY); let cosX = Math.cos(rotX); let sinX = Math.sin(rotX);
+            ctx.rotate(rotZ);
+            let isBackSide = cosY < 0; let depthSize = 9; let depthX = sinY * depthSize; let depthY = sinX * depthSize;
+
+            // 검날 잔상 시스템 트리거 연동
+            let tipX = baseX + Math.cos(rotZ - Math.PI/2) * 190 * cosY; let tipY = baseY + Math.sin(rotZ - Math.PI/2) * 190;
+            if (knifeState !== 'idle') {
+                knifeTrails.push({ x: tipX, y: tipY, life: 1.0 });
+                if(Math.random() > 0.35) {
+                    knifeAuras.push({ x: tipX, y: tipY, vx: (Math.random()-0.5)*3, vy: (Math.random()-0.5)*2 - 1.5, size: Math.random()*22+14, life: 0.9 });
+                }
+            }
+
+            // 3D 기하학 모델 렌더링
+            let ringPoints = []; for (let i = 0; i <= 12; i++) { let angle = (i / 12) * Math.PI * 2; ringPoints.push({ x: Math.cos(angle) * 42 * cosY, y: Math.sin(angle) * 42 }); }
+            let colorRing = { side: "#1d1f26", frontStart: "#4e546b", frontEnd: "#1a1c24", backStart: "#15161c", backEnd: "#0c0d10" };
+            draw3DKarambitFace(ctx, ringPoints, depthX, depthY, isBackSide, colorRing);
+
+            let gripPoints = [{x: 25 * cosY, y: -35}, {x: 85 * cosY, y: -65}, {x: 115 * cosY, y: -45}, {x: 105 * cosY, y: 12}, {x: 55 * cosY, y: 28}, {x: -23 * cosY, y: 32}];
+            let colorGrip = { side: "#0a0c10", frontStart: "#313747", frontEnd: "#11131a", backStart: "#1a1c24", backEnd: "#08090c" };
+            draw3DKarambitFace(ctx, gripPoints, depthX, depthY, isBackSide, colorGrip);
+
+            ctx.fillStyle = isBackSide ? "#040506" : "#0d0e12";
+            for(let i = 0; i < 3; i++) { ctx.beginPath(); ctx.arc((48 + i*16) * cosY + (depthX * 0.5), -14 - i*4 + (depthY * 0.5), 6, 0, Math.PI*2); ctx.fill(); }
+
+            let bladePoints = [{x: 105 * cosY, y: 12}, {x: 125 * cosY, y: -40}, {x: 185 * cosY, y: -65}, {x: 220 * cosY, y: -135}, {x: 212 * cosY, y: -195}, {x: 160 * cosY, y: -125}, {x: 125 * cosY, y: -55}];
+            let colorBlade = { side: "#171921", frontStart: "#eef2ff", frontEnd: "#565e78", backStart: "#2a2d38", backEnd: "#0d0e12" };
+            draw3DKarambitFace(ctx, bladePoints, depthX, depthY, isBackSide, colorBlade);
+            ctx.restore();
+        }
+
+        if (shootFlash > 0 && player.currentWeapon !== 3) {
+            ctx.save();
+            ctx.fillStyle = "#ffbb00"; ctx.beginPath(); ctx.arc(muzzleX, muzzleY, 26 * (shootFlash/3), 0, Math.PI*2); ctx.fill();
+            ctx.fillStyle = "#ffffff"; ctx.beginPath(); ctx.arc(muzzleX, muzzleY, 12 * (shootFlash/3), 0, Math.PI*2); ctx.fill();
+            ctx.restore();
+        }
+    }
+
+    function loop(now) {
+        let dt = (now - lastTime) / 1000; if (dt > 0.1) dt = 0.1; lastTime = now;
+        updatePhysics(dt); handleBotAI(dt); render(); requestAnimationFrame(loop);
+    }
+
+    function respawn() {
+        player.hp = 300; player.vandalAmmo = 25; player.operatorAmmo = 5; player.isZoomed = false; player.isReloading = false; player.pitch = 0;
+        player.vertPos = 0; player.vertVel = 0; player.isGrounded = true; killStack = 0; isDeadSequence = false; player.isSliding = false; player.slideCooldown = 0;
+        knifeState = 'idle'; knifeTimer = 0; knifeTrails = []; knifeAuras = [];
+        bots = [
+            {id: 1, x: 3.5, y: 2.5, hp: 100, dead: false, lastAttack: Date.now() + 500, visible: false},
+            {id: 2, x: 11.5, y: 2.5, hp: 100, dead: false, lastAttack: Date.now() + 500, visible: false},
+            {id: 3, x: 3.5, y: 7.5, hp: 100, dead: false, lastAttack: Date.now() + 500, visible: false},
+            {id: 4, x: 11.5, y: 7.5, hp: 100, dead: false, lastAttack: Date.now() + 500, visible: false}
+        ];
+        botProjectiles = [];
+        document.getElementById('hp-txt').innerText = player.hp; document.getElementById('center-msg').style.display = 'none';
+        document.getElementById('op-scope').style.display = 'none'; document.getElementById('crosshair').style.display = 'block';
+        updateWeaponSpeed();
+    }
+
+    requestAnimationFrame(loop);
+</script>
+</body>
+</html>
